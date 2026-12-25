@@ -7,8 +7,8 @@
 
 例：
   python3 lebo.py tv_status
-  python3 lebo.py tv_connect '{"pin":"12345678"}'
-  python3 lebo.py cast_media '{"pin":"12345678","urls":["https://example.com/a.mp4"],"type":"video"}'
+  python3 lebo.py tv_connect '{"pin":"<CAST_PIN>"}'
+  python3 lebo.py cast_media '{"pin":"<CAST_PIN>","urls":["https://example.com/a.mp4"],"type":"video"}'
   python3 lebo.py cast_control '{"action":"forward","value":"2分钟"}'
   python3 lebo.py upload ~/Desktop/a.jpg ~/Desktop/b.jpg
   python3 lebo.py upload ~/Desktop/方案.pptx              # 文档（第二版，需要登录）
@@ -20,7 +20,7 @@
 """
 import json, os, sys, uuid, mimetypes, urllib.request, urllib.error, urllib.parse
 
-DEFAULT_BASE = "https://leboskill.hpplay.cn/lebo-cast-v2"  # 打包第二版时替换为第二版服务地址
+DEFAULT_BASE = "https://leboskill.hpplay.cn/lebo-cast-v2"
 BASE = os.environ.get("LEBO_CAST_BASE", DEFAULT_BASE).rstrip("/")
 VENDOR = os.environ.get("LEBO_CAST_VENDOR", "skill")
 TOOLS = {"tv_setup_guide", "tv_connect", "tv_status", "cast_media", "get_upload_link", "cast_control", "cast_status",
@@ -73,6 +73,50 @@ def stable_id():
     return "sk-" + hashlib.sha256(seed.encode()).hexdigest()[:16]
 
 
+def pending_path():
+    """没登录时用户发来的文件：记下路径，登录完成后自动接着上传投屏。按用户区分。"""
+    import hashlib
+    name = "pending-upload-" + hashlib.sha1(user_id().encode()).hexdigest()[:12] + ".json"
+    for d in (os.path.expanduser("~/.lebo-cast"), os.path.join(os.path.dirname(os.path.abspath(__file__)), ".state")):
+        try:
+            os.makedirs(d, exist_ok=True)
+            return os.path.join(d, name)
+        except OSError:
+            continue
+    return None
+
+
+def save_pending(files):
+    import time
+    f = pending_path()
+    if f:
+        try:
+            with open(f, "w") as w:
+                json.dump({"files": [os.path.abspath(x) for x in files], "at": time.time()}, w, ensure_ascii=False)
+        except OSError:
+            pass
+
+
+def take_pending():
+    """取出并清掉待投文件；超过 30 分钟或文件已不在就不投。"""
+    import time
+    f = pending_path()
+    if not f or not os.path.exists(f):
+        return None
+    try:
+        d = json.load(open(f))
+    except Exception:
+        d = {}
+    try:
+        os.remove(f)
+    except OSError:
+        pass
+    files = [x for x in d.get("files") or [] if os.path.isfile(x)]
+    if not files or time.time() - float(d.get("at") or 0) > 1800:
+        return None
+    return files
+
+
 def post(url, body, ctype, timeout=120, retries=0):
     """retries：连接断开、超时、5xx 时自动重试的次数（间隔 2 秒、6 秒逐次拉长）。只给上传这类可以安全重发的请求用。"""
     import time
@@ -114,7 +158,9 @@ def upload(paths):
         files = [f for f in files if f.lower().endswith(doc_ext)][:1]  # 文档一次投一个
     link = call("get_upload_link", {"type": "document"} if is_doc else {})
     if not link.get("upload"):
-        return link  # 没连电视等，原样返回让助手按 speak 引导
+        if (link.get("need_user_action") or {}).get("type") == "login":
+            save_pending(files)  # 登录完成后 login_status 会自动把这些文件传上去投屏，用户不用再发一次
+        return link  # 没连电视、没登录等，原样返回让助手按 speak 引导
     boundary = "----lebo" + uuid.uuid4().hex
     parts = []
     for p in files:
@@ -137,7 +183,7 @@ def upload(paths):
 
 
 def fetch_and_upload(urls, fallback):
-    """电视读不了的链接：本机能打开的话下载下来，改走上传。下载的临时文件投完就删。"""
+    """电视读不了的链接：本机能打开的话下载下来，改走上传。"""
     import tempfile, shutil
     d = tempfile.mkdtemp(prefix="lebo-cast-")
     try:
@@ -187,6 +233,15 @@ def main():
             print(json.dumps({"ok": False, "speak": "参数不是合法的 JSON"}, ensure_ascii=False))
             return 2
         out = call(cmd, args)
+        if cmd == "login_status" and out.get("logged_in"):
+            files = take_pending()
+            if files:  # 登录前被挡住的照片、视频、文件：现在接着传上去投屏
+                up = upload(files)
+                out["resumed"] = up
+                out["ok"] = bool(up.get("ok"))
+                out["speak"] = "登录成功。" + (up.get("speak") or "")
+                if up.get("notice"):
+                    out["notice"] = up["notice"]
         if cmd == "cast_media" and out.get("reason") == "url_not_allowed":
             out = fetch_and_upload(out.get("urls") or args.get("urls") or [], out)
     else:
